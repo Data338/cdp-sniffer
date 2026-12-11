@@ -38,7 +38,14 @@ function summarizeHttp(h) {
   return {
     id: h.id, ts: h.ts, method: h.method, url: h.url,
     status_code: h.status_code, duration_ms: h.duration_ms,
-    request_id: h.request_id, has_body: !!h.response_body,
+    request_id: h.request_id,
+    has_body: !!(h.request_body || h.response_body),
+    error_text: h.error_text || null,
+    canceled: h.canceled ? true : false,
+    request_body_truncated: h.request_body_truncated ? true : false,
+    response_body_truncated: h.response_body_truncated ? true : false,
+    cdp_session_id: h.cdp_session_id || null,
+    target_id: h.target_id || null,
   };
 }
 
@@ -181,6 +188,9 @@ const INSTRUCTIONS = [
   '- url filters accept substring (case-insensitive) or prefix "re:<regex>" for FULL REGEX, e.g. url="re:^https?://api\\\\..*\\\\.json$".',
   '- Output is summarized by default. Pass full=true to include params/result/headers/bodies. Use pagination (total_count/has_more/next_offset) for large results.',
   '- WebSocket frames are in sniffer_query_websocket; SSE (Server-Sent Events) messages are in sniffer_query_sse — these are NOT in the main HTTP stream.',
+  '- Binary WebSocket frames are stored byte-exact: opcode=2 payloads are base64 with encoding="base64" (text frames: encoding="utf8").',
+  '- Failed/aborted requests (DNS, CORS, blocked, aborted) DO get an http_events row with error_text set (e.g. "net::ERR_ABORTED") and status_code null.',
+  '- Bodies over CDP_SNIFFER_MAX_BODY chars are stored truncated with request_body_truncated/response_body_truncated=1 — never silently cut.',
   '',
   'RULES:',
   '- Prefer sniffer_query_http for HTTP inspection; use sniffer_query_events only for raw CDP events or non-HTTP domains.',
@@ -190,7 +200,7 @@ const INSTRUCTIONS = [
 ].join('\n');
 
 const server = new McpServer(
-  { name: 'cdp-sniffer', version: '1.3.0' },
+  { name: 'cdp-sniffer', version: '1.4.0' },
   { instructions: INSTRUCTIONS },
 );
 

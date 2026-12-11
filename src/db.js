@@ -12,6 +12,12 @@ const MAX_CDP_EVENTS = parseInt(process.env.CDP_SNIFFER_MAX_EVENTS || '100000');
 const MAX_HTTP_EVENTS = parseInt(process.env.CDP_SNIFFER_MAX_HTTP || '20000');
 const MAX_WS_FRAMES = parseInt(process.env.CDP_SNIFFER_MAX_WS || '50000');
 const MAX_SSE_EVENTS = parseInt(process.env.CDP_SNIFFER_MAX_SSE || '50000');
+// Bodies larger than this are stored truncated (with a `_truncated` flag in the
+// row), never silently cut.
+const MAX_BODY_CHARS = parseInt(process.env.CDP_SNIFFER_MAX_BODY || '200000');
+// Oldest sessions beyond this count are pruned on daemon start, so the DB has a
+// hard upper bound instead of growing forever.
+const MAX_SESSIONS = parseInt(process.env.CDP_SNIFFER_MAX_SESSIONS || '200');
 
 function open() {
   db = new Database(DB_PATH);
@@ -39,6 +45,9 @@ function open() {
       url TEXT,
       status_code INTEGER,
       request_id TEXT,
+      cdp_session_id TEXT,
+      target_id TEXT,
+      target_type TEXT,
       params TEXT,
       result TEXT,
       response_body TEXT,
@@ -56,7 +65,13 @@ function open() {
       request_body TEXT,
       response_headers TEXT,
       response_body TEXT,
-      duration_ms INTEGER
+      duration_ms INTEGER,
+      error_text TEXT,
+      canceled INTEGER DEFAULT 0,
+      request_body_truncated INTEGER DEFAULT 0,
+      response_body_truncated INTEGER DEFAULT 0,
+      cdp_session_id TEXT,
+      target_id TEXT
     );
 
     CREATE TABLE IF NOT EXISTS marks (
@@ -76,7 +91,10 @@ function open() {
       url TEXT,
       direction TEXT,
       opcode INTEGER,
-      payload TEXT
+      payload TEXT,
+      encoding TEXT,
+      cdp_session_id TEXT,
+      target_id TEXT
     );
 
     CREATE TABLE IF NOT EXISTS sse_events (
@@ -88,7 +106,9 @@ function open() {
       url TEXT,
       event_name TEXT,
       event_id TEXT,
-      data TEXT
+      data TEXT,
+      cdp_session_id TEXT,
+      target_id TEXT
     );
 
     CREATE INDEX IF NOT EXISTS idx_cdp_session ON cdp_events(session_id, ts);
@@ -108,9 +128,39 @@ function open() {
     CREATE INDEX IF NOT EXISTS idx_sse_url ON sse_events(url);
   `);
 
-  // Evoluções de schema — ALTER ADD COLUMN é atômico e sem migration
-  try { db.exec('ALTER TABLE http_events ADD COLUMN request_id TEXT'); } catch (e) { /* coluna já existe */ }
+  // Evoluções de schema — ALTER ADD COLUMN é atômico e sem migration.
+  // (lições da auditoria: precisamos distinguir sessão CDP/target, marcar
+  // truncamento e registrar falhas de request de forma explícita)
+  function addColumn(sql) { try { db.exec(sql); } catch (e) { /* coluna já existe */ } }
+  addColumn('ALTER TABLE http_events ADD COLUMN request_id TEXT');
+  addColumn('ALTER TABLE http_events ADD COLUMN error_text TEXT');
+  addColumn('ALTER TABLE http_events ADD COLUMN canceled INTEGER DEFAULT 0');
+  addColumn('ALTER TABLE http_events ADD COLUMN request_body_truncated INTEGER DEFAULT 0');
+  addColumn('ALTER TABLE http_events ADD COLUMN response_body_truncated INTEGER DEFAULT 0');
+  addColumn('ALTER TABLE http_events ADD COLUMN cdp_session_id TEXT');
+  addColumn('ALTER TABLE http_events ADD COLUMN target_id TEXT');
+  addColumn('ALTER TABLE cdp_events ADD COLUMN cdp_session_id TEXT');
+  addColumn('ALTER TABLE cdp_events ADD COLUMN target_id TEXT');
+  addColumn('ALTER TABLE cdp_events ADD COLUMN target_type TEXT');
+  addColumn('ALTER TABLE ws_frames ADD COLUMN encoding TEXT');
+  addColumn('ALTER TABLE ws_frames ADD COLUMN cdp_session_id TEXT');
+  addColumn('ALTER TABLE ws_frames ADD COLUMN target_id TEXT');
+  addColumn('ALTER TABLE sse_events ADD COLUMN cdp_session_id TEXT');
+  addColumn('ALTER TABLE sse_events ADD COLUMN target_id TEXT');
   try { db.exec('CREATE INDEX IF NOT EXISTS idx_http_request ON http_events(request_id)'); } catch (e) {}
+  try { db.exec('CREATE INDEX IF NOT EXISTS idx_http_cdp_session ON http_events(cdp_session_id)'); } catch (e) {}
+  try { db.exec('CREATE INDEX IF NOT EXISTS idx_cdp_cdp_session ON cdp_events(cdp_session_id)'); } catch (e) {}
+
+  // auto_vacuum=INCREMENTAL só passa a valer após um VACUUM; fazemos isso aqui
+  // apenas quando o arquivo já está pequeno (evita travar em DBs de GB).
+  try {
+    var av = db.pragma('auto_vacuum', { simple: true });
+    if (av !== 1) {
+      db.pragma('auto_vacuum = INCREMENTAL');
+      var pages = db.pragma('page_count', { simple: true }) || 0;
+      if (pages < 50000) db.exec('VACUUM');
+    }
+  } catch (e) { /* pragma best-effort */ }
 
   // Operador REGEXP (url/body regex search). Pattern inválido → não casa (não quebra a query).
   db.function('regexp', { deterministic: true }, function (pattern, text) {
@@ -122,12 +172,33 @@ function open() {
 }
 
 function close() {
-  if (db) { db.close(); db = null; }
+  if (!db) return;
+  try { db.pragma('wal_checkpoint(TRUNCATE)'); } catch (e) { /* best effort */ }
+  db.close();
+  db = null;
 }
 
 function getDb() {
   if (!db) open();
   return db;
+}
+
+function pruneOldSessions(keep) {
+  const d = getDb();
+  const rows = d.prepare('SELECT id FROM sessions ORDER BY started_at ASC, rowid ASC').all();
+  if (rows.length <= keep) return 0;
+  const victims = rows.slice(0, rows.length - keep).map(r => r.id);
+  const tables = ['cdp_events', 'http_events', 'marks', 'ws_frames', 'sse_events'];
+  const tx = d.transaction(() => {
+    for (const sid of victims) {
+      for (const t of tables) d.prepare('DELETE FROM ' + t + ' WHERE session_id = ?').run(sid);
+      d.prepare('DELETE FROM sessions WHERE id = ?').run(sid);
+    }
+  });
+  tx();
+  // Reaproveita as páginas liberadas (auto_vacuum=INCREMENTAL; no-op se ainda não ativo).
+  try { d.pragma('incremental_vacuum'); } catch (e) { /* best effort */ }
+  return victims.length;
 }
 
 function startSession(sessionId) {
@@ -138,6 +209,7 @@ function startSession(sessionId) {
   } else {
     d.prepare('INSERT INTO sessions (id) VALUES (?)').run(sessionId);
   }
+  pruneOldSessions(MAX_SESSIONS);
 }
 
 function endSession(sessionId) {
@@ -162,6 +234,26 @@ function getSessions(limit) {
 
 // --- CDP Events ---
 
+// Retenção POR SESSÃO. O DELETE antigo era global: um run longo apagava o
+// histórico raw de todas as outras sessões.
+function trimSession(table, sessionId, maxRows, keepRows) {
+  const d = getDb();
+  const n = d.prepare('SELECT COUNT(*) as c FROM ' + table + ' WHERE session_id = ?').get(sessionId).c;
+  if (n <= maxRows) return n;
+  d.prepare(
+    'DELETE FROM ' + table + ' WHERE session_id = ? AND id NOT IN ' +
+    '(SELECT id FROM ' + table + ' WHERE session_id = ? ORDER BY id DESC LIMIT ?)'
+  ).run(sessionId, sessionId, keepRows);
+  return d.prepare('SELECT COUNT(*) as c FROM ' + table + ' WHERE session_id = ?').get(sessionId).c;
+}
+
+function truncateField(value, maxLen) {
+  if (value === undefined || value === null) return { text: null, truncated: 0 };
+  const s = String(value);
+  if (s.length <= maxLen) return { text: s, truncated: 0 };
+  return { text: s.slice(0, maxLen), truncated: 1 };
+}
+
 let cdpStmt;
 let cdpCount = 0;
 
@@ -170,9 +262,11 @@ function insertCdpEvent(event) {
   if (!cdpStmt) {
     cdpStmt = d.prepare(`
       INSERT INTO cdp_events (session_id, ws_id, ts, type, direction, domain, method,
-        http_method, url, status_code, request_id, params, result, response_body, duration_ms)
+        http_method, url, status_code, request_id, cdp_session_id, target_id, target_type,
+        params, result, response_body, duration_ms)
       VALUES (@session_id, @ws_id, @ts, @type, @direction, @domain, @method,
-        @http_method, @url, @status_code, @request_id, @params, @result, @response_body, @duration_ms)
+        @http_method, @url, @status_code, @request_id, @cdp_session_id, @target_id, @target_type,
+        @params, @result, @response_body, @duration_ms)
     `);
   }
 
@@ -188,6 +282,9 @@ function insertCdpEvent(event) {
     url: event.url ? event.url.slice(0, 2000) : null,
     status_code: event.status_code || null,
     request_id: event.request_id ? String(event.request_id).slice(0, 200) : null,
+    cdp_session_id: event.cdp_session_id || null,
+    target_id: event.target_id || null,
+    target_type: event.target_type || null,
     params: safeTruncate(event.params, 100000),
     result: safeTruncate(event.result, 100000),
     response_body: event.response_body ? String(event.response_body).slice(0, 200000) : null,
@@ -195,10 +292,9 @@ function insertCdpEvent(event) {
   });
 
   cdpCount++;
-  if (cdpCount >= MAX_CDP_EVENTS && cdpCount % 2000 === 0) {
-    const keep = MAX_CDP_EVENTS - 2000;
-    d.prepare('DELETE FROM cdp_events WHERE id NOT IN (SELECT id FROM cdp_events ORDER BY id DESC LIMIT ?)').run(keep);
-    cdpCount = d.prepare('SELECT COUNT(*) as c FROM cdp_events').get().c;
+  const cdpStep = Math.max(50, Math.min(2000, Math.floor(MAX_CDP_EVENTS / 10)));
+  if (cdpCount >= MAX_CDP_EVENTS && cdpCount % cdpStep === 0) {
+    cdpCount = trimSession('cdp_events', event.session_id, MAX_CDP_EVENTS, Math.max(1, Math.floor(MAX_CDP_EVENTS * 0.9)));
   }
 
   return row.lastInsertRowid;
@@ -214,31 +310,40 @@ function insertHttpEvent(event) {
   if (!httpStmt) {
     httpStmt = d.prepare(`
       INSERT INTO http_events (session_id, ts, method, url, status_code,
-        request_headers, request_body, response_headers, response_body, duration_ms, request_id)
+        request_headers, request_body, response_headers, response_body, duration_ms, request_id,
+        error_text, canceled, request_body_truncated, response_body_truncated, cdp_session_id, target_id)
       VALUES (@session_id, @ts, @method, @url, @status_code,
-        @request_headers, @request_body, @response_headers, @response_body, @duration_ms, @request_id)
+        @request_headers, @request_body, @response_headers, @response_body, @duration_ms, @request_id,
+        @error_text, @canceled, @request_body_truncated, @response_body_truncated, @cdp_session_id, @target_id)
     `);
   }
 
+  const rb = truncateField(event.request_body, MAX_BODY_CHARS);
+  const sb = truncateField(event.response_body, MAX_BODY_CHARS);
   httpStmt.run({
     session_id: event.session_id,
     ts: event.ts,
     method: event.method,
     url: event.url ? event.url.slice(0, 2000) : null,
-    status_code: event.status_code || null,
+    status_code: event.status_code != null ? event.status_code : null,
     request_headers: event.request_headers ? JSON.stringify(event.request_headers) : null,
-    request_body: event.request_body ? String(event.request_body).slice(0, 200000) : null,
+    request_body: rb.text,
     response_headers: event.response_headers ? JSON.stringify(event.response_headers) : null,
-    response_body: event.response_body ? String(event.response_body).slice(0, 200000) : null,
-    duration_ms: event.duration_ms || null,
+    response_body: sb.text,
+    duration_ms: event.duration_ms != null ? event.duration_ms : null,
     request_id: event.request_id ? String(event.request_id).slice(0, 200) : null,
+    error_text: event.error_text || null,
+    canceled: event.canceled ? 1 : 0,
+    request_body_truncated: rb.truncated || (event.request_body_truncated ? 1 : 0),
+    response_body_truncated: sb.truncated || (event.response_body_truncated ? 1 : 0),
+    cdp_session_id: event.cdp_session_id || null,
+    target_id: event.target_id || null,
   });
 
   httpCount++;
-  if (httpCount >= MAX_HTTP_EVENTS && httpCount % 500 === 0) {
-    const keep = MAX_HTTP_EVENTS - 500;
-    d.prepare('DELETE FROM http_events WHERE id NOT IN (SELECT id FROM http_events ORDER BY id DESC LIMIT ?)').run(keep);
-    httpCount = d.prepare('SELECT COUNT(*) as c FROM http_events').get().c;
+  const httpStep = Math.max(10, Math.min(500, Math.floor(MAX_HTTP_EVENTS / 4)));
+  if (httpCount >= MAX_HTTP_EVENTS && httpCount % httpStep === 0) {
+    httpCount = trimSession('http_events', event.session_id, MAX_HTTP_EVENTS, Math.max(1, Math.floor(MAX_HTTP_EVENTS * 0.9)));
   }
 }
 
@@ -269,10 +374,11 @@ function insertWsFrame(frame) {
   const d = getDb();
   if (!wsStmt) {
     wsStmt = d.prepare(`
-      INSERT INTO ws_frames (session_id, ws_id, ts, request_id, url, direction, opcode, payload)
-      VALUES (@session_id, @ws_id, @ts, @request_id, @url, @direction, @opcode, @payload)
+      INSERT INTO ws_frames (session_id, ws_id, ts, request_id, url, direction, opcode, payload, encoding, cdp_session_id, target_id)
+      VALUES (@session_id, @ws_id, @ts, @request_id, @url, @direction, @opcode, @payload, @encoding, @cdp_session_id, @target_id)
     `);
   }
+  const payload = truncateField(frame.payload, MAX_BODY_CHARS);
   wsStmt.run({
     session_id: frame.session_id,
     ws_id: frame.wsId || null,
@@ -281,13 +387,15 @@ function insertWsFrame(frame) {
     url: frame.url ? frame.url.slice(0, 2000) : null,
     direction: frame.direction || null,
     opcode: frame.opcode != null ? frame.opcode : null,
-    payload: frame.payload != null ? String(frame.payload).slice(0, 200000) : null,
+    payload: payload.text,
+    encoding: frame.encoding || null,
+    cdp_session_id: frame.cdp_session_id || null,
+    target_id: frame.target_id || null,
   });
   wsCount++;
-  if (wsCount >= MAX_WS_FRAMES && wsCount % 1000 === 0) {
-    const keep = MAX_WS_FRAMES - 1000;
-    d.prepare('DELETE FROM ws_frames WHERE id NOT IN (SELECT id FROM ws_frames ORDER BY id DESC LIMIT ?)').run(keep);
-    wsCount = d.prepare('SELECT COUNT(*) as c FROM ws_frames').get().c;
+  const wsStep = Math.max(50, Math.min(1000, Math.floor(MAX_WS_FRAMES / 10)));
+  if (wsCount >= MAX_WS_FRAMES && wsCount % wsStep === 0) {
+    wsCount = trimSession('ws_frames', frame.session_id, MAX_WS_FRAMES, Math.max(1, Math.floor(MAX_WS_FRAMES * 0.9)));
   }
 }
 
@@ -300,8 +408,8 @@ function insertSseEvent(event) {
   const d = getDb();
   if (!sseStmt) {
     sseStmt = d.prepare(`
-      INSERT INTO sse_events (session_id, ws_id, ts, request_id, url, event_name, event_id, data)
-      VALUES (@session_id, @ws_id, @ts, @request_id, @url, @event_name, @event_id, @data)
+      INSERT INTO sse_events (session_id, ws_id, ts, request_id, url, event_name, event_id, data, cdp_session_id, target_id)
+      VALUES (@session_id, @ws_id, @ts, @request_id, @url, @event_name, @event_id, @data, @cdp_session_id, @target_id)
     `);
   }
   sseStmt.run({
@@ -312,13 +420,14 @@ function insertSseEvent(event) {
     url: event.url ? event.url.slice(0, 2000) : null,
     event_name: event.event_name || null,
     event_id: event.event_id ? String(event.event_id).slice(0, 200) : null,
-    data: event.data != null ? String(event.data).slice(0, 200000) : null,
+    data: event.data != null ? String(event.data).slice(0, MAX_BODY_CHARS) : null,
+    cdp_session_id: event.cdp_session_id || null,
+    target_id: event.target_id || null,
   });
   sseCount++;
-  if (sseCount >= MAX_SSE_EVENTS && sseCount % 1000 === 0) {
-    const keep = MAX_SSE_EVENTS - 1000;
-    d.prepare('DELETE FROM sse_events WHERE id NOT IN (SELECT id FROM sse_events ORDER BY id DESC LIMIT ?)').run(keep);
-    sseCount = d.prepare('SELECT COUNT(*) as c FROM sse_events').get().c;
+  const sseStep = Math.max(50, Math.min(1000, Math.floor(MAX_SSE_EVENTS / 10)));
+  if (sseCount >= MAX_SSE_EVENTS && sseCount % sseStep === 0) {
+    sseCount = trimSession('sse_events', event.session_id, MAX_SSE_EVENTS, Math.max(1, Math.floor(MAX_SSE_EVENTS * 0.9)));
   }
 }
 
@@ -608,6 +717,9 @@ function getStats(sessionId) {
     console_ui_count: d.prepare("SELECT COUNT(*) as c FROM cdp_events WHERE session_id = ? AND domain = 'Console' AND params LIKE '%[cdp-ui]%'").get(sessionId).c,
     ws_frames: d.prepare('SELECT COUNT(*) as c FROM ws_frames WHERE session_id = ?').get(sessionId).c,
     sse_events: d.prepare('SELECT COUNT(*) as c FROM sse_events WHERE session_id = ?').get(sessionId).c,
+    http_errors: d.prepare('SELECT COUNT(*) as c FROM http_events WHERE session_id = ? AND error_text IS NOT NULL').get(sessionId).c,
+    truncated_bodies: d.prepare('SELECT COUNT(*) as c FROM http_events WHERE session_id = ? AND (request_body_truncated = 1 OR response_body_truncated = 1)').get(sessionId).c,
+    cdp_sessions: d.prepare('SELECT COUNT(DISTINCT cdp_session_id) as c FROM http_events WHERE session_id = ?').get(sessionId).c,
     pending_marks: d.prepare('SELECT label, ts FROM marks WHERE session_id = ? ORDER BY ts DESC LIMIT 10').all(sessionId),
     domain_counts: d.prepare('SELECT domain, COUNT(*) as count FROM cdp_events WHERE session_id = ? AND domain IS NOT NULL GROUP BY domain ORDER BY count DESC').all(sessionId),
     top_urls: d.prepare('SELECT url, COUNT(*) as count FROM http_events WHERE session_id = ? AND url IS NOT NULL GROUP BY url ORDER BY count DESC LIMIT 20').all(sessionId),
@@ -629,14 +741,30 @@ function safeTruncate(val, maxLen) {
   } catch { return null; }
 }
 
-function updateCdpBody(requestId, body) {
-  if (!requestId || !body) return;
+function updateCdpBody(requestId, body, cdpSessionId) {
+  if (!requestId || body == null) return;
+  const d = getDb();
   const rid = String(requestId).slice(0, 200);
-  const b = String(body).slice(0, 200000);
-  getDb().prepare('UPDATE cdp_events SET response_body = ? WHERE request_id = ? AND response_body IS NULL').run(b, rid);
+  const t = truncateField(body, MAX_BODY_CHARS);
+  const extra = cdpSessionId ? ' AND cdp_session_id = ?' : '';
+  const args = cdpSessionId ? [rid, cdpSessionId] : [rid];
+  d.prepare('UPDATE cdp_events SET response_body = ? WHERE request_id = ?' + extra + ' AND response_body IS NULL').run(t.text, ...args);
   // backfill também no row consolidado (finalize acontece no loadingFinished,
   // então o body chega depois do INSERT do http_events)
-  getDb().prepare('UPDATE http_events SET response_body = ? WHERE request_id = ? AND response_body IS NULL').run(b, rid);
+  d.prepare(
+    'UPDATE http_events SET response_body = ?, response_body_truncated = ? WHERE request_id = ?' + extra + ' AND response_body IS NULL'
+  ).run(t.text, t.truncated, ...args);
+}
+
+function updateHttpRequestBody(requestId, body, cdpSessionId) {
+  if (!requestId || body == null) return;
+  const rid = String(requestId).slice(0, 200);
+  const t = truncateField(body, MAX_BODY_CHARS);
+  const extra = cdpSessionId ? ' AND cdp_session_id = ?' : '';
+  const args = cdpSessionId ? [t.text, t.truncated, rid, cdpSessionId] : [t.text, t.truncated, rid];
+  getDb().prepare(
+    'UPDATE http_events SET request_body = ?, request_body_truncated = ? WHERE request_id = ?' + extra + ' AND request_body IS NULL'
+  ).run(...args);
 }
 
 function clearAll(sessionId) {
@@ -647,17 +775,25 @@ function clearAll(sessionId) {
     d.prepare('DELETE FROM marks WHERE session_id = ?').run(sessionId);
     d.prepare('DELETE FROM ws_frames WHERE session_id = ?').run(sessionId);
     d.prepare('DELETE FROM sse_events WHERE session_id = ?').run(sessionId);
+    d.prepare('DELETE FROM sessions WHERE id = ?').run(sessionId);
   } else {
     d.prepare('DELETE FROM cdp_events').run();
     d.prepare('DELETE FROM http_events').run();
     d.prepare('DELETE FROM marks').run();
     d.prepare('DELETE FROM ws_frames').run();
     d.prepare('DELETE FROM sse_events').run();
+    d.prepare('DELETE FROM sessions').run();
   }
   cdpCount = d.prepare('SELECT COUNT(*) as c FROM cdp_events').get().c;
   httpCount = d.prepare('SELECT COUNT(*) as c FROM http_events').get().c;
   wsCount = d.prepare('SELECT COUNT(*) as c FROM ws_frames').get().c;
   sseCount = d.prepare('SELECT COUNT(*) as c FROM sse_events').get().c;
+  try { d.prepare('DELETE FROM sqlite_sequence').run(); } catch (e) { /* tabela pode não existir */ }
+  if (!sessionId) {
+    // "limpar tudo" é a hora de devolver o espaço em disco de verdade.
+    try { d.exec('VACUUM'); } catch (e) { /* DB em uso: fica para o próximo open */ }
+  }
+  try { d.pragma('wal_checkpoint(TRUNCATE)'); } catch (e) {}
 }
 
 module.exports = {
@@ -674,6 +810,8 @@ module.exports = {
   insertCdpEvent,
   insertHttpEvent,
   updateCdpBody,
+  updateHttpRequestBody,
+  pruneOldSessions,
   insertWsFrame,
   insertSseEvent,
   insertMark,

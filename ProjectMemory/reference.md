@@ -111,10 +111,12 @@ Output default é sumarizado (campos-chave + `has_body`); `full: true` retorna p
 | `CDP_CHROME_PORT` | `9222` | Porta do Chrome remote debugging |
 | `CDP_PROXY_PORT` | `9223` | Porta do proxy CDP |
 | `CDP_SNIFFER_DB_DIR` | `~/Documents/logs` | Diretório do SQLite |
-| `CDP_SNIFFER_MAX_EVENTS` | `100000` | Máximo de eventos CDP no buffer circular |
-| `CDP_SNIFFER_MAX_HTTP` | `20000` | Máximo de HTTP events no buffer circular |
-| `CDP_SNIFFER_MAX_WS` | `50000` | Máximo de WebSocket frames no buffer circular |
-| `CDP_SNIFFER_MAX_SSE` | `50000` | Máximo de SSE events no buffer circular |
+| `CDP_SNIFFER_MAX_EVENTS` | `100000` | Máximo de eventos CDP **por sessão** (as mais antigas são podadas) |
+| `CDP_SNIFFER_MAX_HTTP` | `20000` | Máximo de HTTP events **por sessão** |
+| `CDP_SNIFFER_MAX_WS` | `50000` | Máximo de WebSocket frames **por sessão** |
+| `CDP_SNIFFER_MAX_SSE` | `50000` | Máximo de SSE events **por sessão** |
+| `CDP_SNIFFER_MAX_BODY` | `200000` | Máximo de chars por body; acima disso grava truncado **com flag** |
+| `CDP_SNIFFER_MAX_SESSIONS` | `200` | Sessões mais antigas são apagadas no start do daemon (limite duro do DB) |
 | `SNIFFER_PROFILE` | — | Fallback de `--profile=` pra o `sniffer-start` (MCP `sniffer_start_stack` passa param `profile` como arg, mas a env funciona se o script for chamado de outros lugares) |
 
 ## DB Schema
@@ -140,7 +142,10 @@ method         TEXT                    -- Full CDP method name
 http_method    TEXT                    -- GET | POST | PUT | DELETE (from Network enrichment)
 url            TEXT                    -- HTTP URL (from Network enrichment)
 status_code    INTEGER                 -- HTTP status (from Network enrichment)
-request_id     TEXT                    -- CDP requestId for correlation
+request_id     TEXT                    -- CDP requestId for correlation (indexado em todos os Network.*)
+cdp_session_id TEXT                    -- sessão CDP (flatten) que originou o evento
+target_id      TEXT                    -- Chrome targetId (page/iframe/worker)
+target_type    TEXT                    -- page | iframe | worker | service_worker | ...
 params         TEXT                    -- JSON string
 result         TEXT                    -- JSON string
 response_body  TEXT                    -- Decoded response body (from getResponseBody)
@@ -155,11 +160,18 @@ ts                INTEGER NOT NULL
 method            TEXT NOT NULL
 url               TEXT NOT NULL
 status_code       INTEGER
-request_headers   TEXT
+request_headers   TEXT                -- inclui Cookie/Authorization (merge do requestWillBeSentExtraInfo)
 request_body      TEXT
 response_headers  TEXT
 response_body     TEXT
 duration_ms       INTEGER
+request_id        TEXT                -- CDP requestId (liga ao cdp_events e ao redirect chain)
+error_text        TEXT                -- net::ERR_ABORTED, CORS, DNS... (request sem resposta)
+canceled          INTEGER DEFAULT 0   -- 1 quando loadingFailed.canceled
+request_body_truncated  INTEGER DEFAULT 0
+response_body_truncated INTEGER DEFAULT 0
+cdp_session_id    TEXT
+target_id         TEXT
 ```
 
 ### marks
@@ -181,7 +193,10 @@ request_id  TEXT                -- CDP requestId (correlates with cdp_events)
 url         TEXT                -- WebSocket URL
 direction   TEXT                -- sent | received
 opcode      INTEGER             -- 1=text 2=binary 8=close 9=ping 10=pong
-payload     TEXT                -- decoded (base64→utf8 for binary)
+payload     TEXT                -- opcode=1: UTF-8 text; opcode!=1: base64 bytes (see encoding)
+encoding    TEXT                -- utf8 | base64
+cdp_session_id TEXT
+target_id   TEXT
 ```
 
 ### sse_events
@@ -195,12 +210,14 @@ url         TEXT                -- EventSource URL
 event_name  TEXT                -- SSE "event:" field
 event_id    TEXT                -- SSE "id:" field
 data        TEXT                -- SSE "data:" field
+cdp_session_id TEXT
+target_id   TEXT
 ```
 
 ## Files
 
 ```
-~/Documents/tools/cdp-sniffer/
+~/tools/cdp-sniffer/
 ├── AGENTS.md                  → Portal de documentação
 ├── package.json
 ├── index.js                   → Entry point (daemon + CLI)
@@ -218,10 +235,10 @@ data        TEXT                -- SSE "data:" field
     ├── reference.md           ← este arquivo
     └── development.md
 
-~/bin/sniffer                  → symlink → ~/Documents/tools/cdp-sniffer/index.js
-~/.local/bin/sniffer           → symlink → ~/Documents/tools/cdp-sniffer/index.js
-~/.local/bin/sniffer-start     → symlink → ~/Documents/tools/cdp-sniffer/sniffer-start
-~/.local/bin/sniffer-mcp       → symlink → ~/Documents/tools/cdp-sniffer/src/mcp.mjs
+~/bin/sniffer                  → symlink → ~/tools/cdp-sniffer/index.js
+~/.local/bin/sniffer           → symlink → ~/tools/cdp-sniffer/index.js
+~/.local/bin/sniffer-start     → symlink → ~/tools/cdp-sniffer/sniffer-start
+~/.local/bin/sniffer-mcp       → symlink → ~/tools/cdp-sniffer/src/mcp.mjs
 ~/Documents/logs/cdp-sniffer.db → SQLite database
 ```
 

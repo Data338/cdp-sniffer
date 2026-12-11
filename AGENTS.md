@@ -72,8 +72,30 @@ CLI installed as `sniffer-start` via `~/bin`; profile flag also exposed in MCP `
 - **opencode**: `~/.config/opencode/opencode.json` → `mcp."cdp-sniffer"`
 - **dsh/omdsh**: `~/.dsh/profiles/shared/scripts/generate-cordis-patch.py` → `MCP_SERVERS` (regenerates `cordis.patch.yml`; probe with `scripts/probe-mcp-tools.mjs`)
 
-Any other harness: point its MCP stdio config at `node ~/Documents/tools/cdp-sniffer/src/mcp.mjs` (or `sniffer-mcp` on PATH). Read tools work against the live DB (WAL) while the daemon captures. `sniffer_start_stack` launches the full stack (Chrome + daemon); `sniffer_control_daemon start` only starts the daemon (requires Chrome already on :9222).
+Any other harness: point its MCP stdio config at `node ~/tools/cdp-sniffer/src/mcp.mjs` (or `sniffer-mcp` on PATH). Read tools work against the live DB (WAL) while the daemon captures. `sniffer_start_stack` launches the full stack (Chrome + daemon); `sniffer_control_daemon start` only starts the daemon (requires Chrome already on :9222).
 
 ## HTTP consolidation
 
 Since v1.2, the daemon aggregates raw CDP `Network.*` events into one consolidated `http_events` row per request (method/url/headers/body/duration, `request_id` links back to the raw `cdp_events`). Prefer `sniffer query-http` / `sniffer_get_http` for API inspection; use `sniffer query`/`sniffer_query_events` only for raw CDP internals.
+
+Since v1.4 (capture audit fixes):
+
+- capture is browser-level `Target.setAutoAttach` flatten: OOPIF iframes + workers are their own `cdp_session_id`/`target_id`
+- request headers include `Cookie`/`Authorization` (merged from `requestWillBeSentExtraInfo`)
+- multipart/streamed bodies come from `Network.getRequestPostData`
+- aborted requests get a row with `error_text` (`net::ERR_ABORTED`, CORS, DNS...)
+- binary WS payloads are base64 with `ws_frames.encoding = "base64"`
+- bodies over `CDP_SNIFFER_MAX_BODY` are truncated **and flagged** (`*_body_truncated`)
+- retention is per session and `CDP_SNIFFER_MAX_SESSIONS` bounds the DB
+
+## Tests
+
+```bash
+npm run test:db     # retention/migration, no Chrome needed
+npm run test:live   # 15 capture assertions; needs Chrome on :9222 + daemon on :9223
+```
+
+`test:live` needs the daemon writing to the same DB dir as the test process
+(`CDP_SNIFFER_DB_DIR`) and proves the audit regressions stay fixed — run it after touching
+`src/proxy.js` or `src/db.js`.
+

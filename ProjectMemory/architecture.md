@@ -45,19 +45,29 @@ O mesmo `index.js` opera em dois modos, detectados pelo `process.argv`:
 └─────────────────────────────────────────────────┘
 ```
 
-### Observer (proxy.js — `startObserver`)
+### Capture (proxy.js — `startCapture`)
 
-Conecta-se **ativamente** ao Chrome, sem precisar de cliente externo:
+Conecta-se **ativamente** ao Chrome, sem cliente externo, numa única conexão browser-level
+com sessões flatten (`sessionId` em cada mensagem):
 
 1. GET `/json/version` → pega `webSocketDebuggerUrl`
 2. WebSocket conecta no browser endpoint
-3. Envia `Target.setDiscoverTargets` + `Target.getTargets`
-4. Para cada página (existente ou nova via `Target.targetCreated`):
-   - Abre WS em `/devtools/page/{targetId}`
-   - Habilita 6 domínios: Network, Console, Page, Runtime, DOM, Storage
-   - Injeta script de UI observer via `Page.addScriptToEvaluateOnNewDocument`
-   - Para cada `Network.responseReceived` XHR/Fetch: busca corpo com `Network.getResponseBody`
-5. Reconexão com backoff exponencial (1s → 60s) se o WS do browser cair
+3. Envia `Target.setDiscoverTargets` + `Target.setAutoAttach({autoAttach, waitForDebuggerOnStart, flatten})` + `Target.getTargets`
+4. `Target.attachedToTarget` (OOPIF iframe, worker, service worker, shared worker) e
+   `Target.targetCreated` de página nova (sem opener → attach explícito):
+   - Habilita 6 domínios na **sessão** (Network, Console, Page, Runtime, DOM, Storage)
+   - Injeta o observer de UI via `Page.addScriptToEvaluateOnNewDocument`
+   - Só então `Runtime.runIfWaitingForDebugger` (a página não roda antes dos domínios)
+5. Consolidação por sessão: `requestWillBeSent` + `requestWillBeSentExtraInfo` (headers
+   reais, incluindo Cookie) + `responseReceivedExtraInfo/Received` + `loadingFinished` `
+   ou `loadingFailed` (abort/CORS/DNS) → 1 linha `http_events`
+6. Corpos: `getRequestPostData` quando `hasPostData` sem `postData` (multipart/streamed);
+   `getResponseBody` para XHR/Fetch/Document
+7. Reconexão com backoff exponencial (1s → 60s); `sessions` são re-anexadas via `getTargets`
+
+Limitação conhecida: navegação disparada *no mesmo instante* da criação de uma aba sem opener
+(`/json/new?<url>`, automação) pode perder a requisição do Document; sub-recursos e XHR são
+capturados. Abrir a aba e navegar depois (fluxo normal) não perde nada.
 
 ### Relay (proxy.js — `wss.on('connection')`)
 

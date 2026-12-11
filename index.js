@@ -51,7 +51,8 @@ async function start() {
   createProxy(PROXY_PORT, CHROME_PORT, {
     onCdpEvent: function (e) { db.insertCdpEvent(e); },
     onHttpEvent: function (e) { db.insertHttpEvent(e); },
-    onResponseBody: function (requestId, body) { db.updateCdpBody(requestId, body); },
+    onResponseBody: function (requestId, body, cdpSessionId) { db.updateCdpBody(requestId, body, cdpSessionId); },
+    onRequestBody: function (requestId, body, cdpSessionId) { db.updateHttpRequestBody(requestId, body, cdpSessionId); },
     onWsFrame: function (e) { db.insertWsFrame(e); },
     onSseEvent: function (e) { db.insertSseEvent(e); },
     onWsConnect: function () { db.incrementConnections(SESSION_ID); },
