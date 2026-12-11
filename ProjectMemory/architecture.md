@@ -54,7 +54,9 @@ com sessões flatten (`sessionId` em cada mensagem):
 2. WebSocket conecta no browser endpoint
 3. Envia `Target.setDiscoverTargets` + `Target.setAutoAttach({autoAttach, waitForDebuggerOnStart, flatten})` + `Target.getTargets`
 4. `Target.attachedToTarget` (OOPIF iframe, worker, service worker, shared worker) e
-   `Target.targetCreated` de página nova (sem opener → attach explícito):
+   `Target.targetCreated` de página nova (sem opener → attach explícito). O auto-attach é
+   armado **em cada sessão pai** com `waitForDebuggerOnStart`, então o filho nasce pausado e
+   não perde a primeira request enquanto os domínios são habilitados:
    - Habilita 6 domínios na **sessão** (Network, Console, Page, Runtime, DOM, Storage)
    - Injeta o observer de UI via `Page.addScriptToEvaluateOnNewDocument`
    - Só então `Runtime.runIfWaitingForDebugger` (a página não roda antes dos domínios)

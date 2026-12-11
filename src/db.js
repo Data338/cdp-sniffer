@@ -285,7 +285,7 @@ function insertCdpEvent(event) {
     cdp_session_id: event.cdp_session_id || null,
     target_id: event.target_id || null,
     target_type: event.target_type || null,
-    params: safeTruncate(event.params, 100000),
+    params: event.params ? safeTruncate(event.params, 100000) : (event.error ? safeTruncate({ _error: event.error }, 10000) : null),
     result: safeTruncate(event.result, 100000),
     response_body: event.response_body ? String(event.response_body).slice(0, 200000) : null,
     duration_ms: event.duration_ms || null,

@@ -164,6 +164,15 @@ function createProxy(listenPort, targetPort, handlers) {
       sendRaw('Target.detachFromTarget', { sessionId: cdpSessionId });
       return null;
     }
+    // One session per target: a target can be reached by our explicit attach AND
+    // by parent auto-attach. Keep the first, detach the duplicate (after resuming
+    // it, so a paused target never hangs).
+    var existingState = sessionsByTarget.get(targetInfo.targetId);
+    if (existingState && existingState.sessionId !== cdpSessionId) {
+      sendRaw('Runtime.runIfWaitingForDebugger', {}, cdpSessionId);
+      sendRaw('Target.detachFromTarget', { sessionId: cdpSessionId });
+      return null;
+    }
     var st = {
       sessionId: cdpSessionId,
       targetId: targetInfo.targetId,
@@ -193,6 +202,11 @@ function createProxy(listenPort, targetPort, handlers) {
         sendRaw('Page.addScriptToEvaluateOnNewDocument', { source: OBSERVER_SCRIPT }, cdpSessionId);
       }
     }
+    // Child targets (OOPIF iframes, dedicated/shared/service workers) are only
+    // auto-attached as RELATED targets of their parent session. With
+    // waitForDebuggerOnStart the child is paused until setupSession() enables
+    // its capture domains, so its first requests are not lost.
+    sendRaw('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, cdpSessionId);
     // Resume last: every domain above is enabled before the target runs.
     sendRaw('Runtime.runIfWaitingForDebugger', {}, cdpSessionId);
     if (OBSERVER_SCRIPT && (type === 'page' || type === 'iframe' || type === 'webview')) {
@@ -456,7 +470,10 @@ function createProxy(listenPort, targetPort, handlers) {
       // A brand-new tab (Target.createTarget, Ctrl+T, /json/new) has no opener,
       // so it must be attached explicitly or its traffic is invisible.
       var info = p.targetInfo || {};
-      if (targetTypeOk(info.type) && !targetUrlSkipped(info.url) && !sessionsByTarget.has(info.targetId)) {
+      // Only tabs need an explicit attach: they have no opener, so the
+      // browser-level auto-attach does not treat them as related. Iframes and
+      // workers are auto-attached by their parent session (see setupSession).
+      if (info.type === 'page' && !targetUrlSkipped(info.url) && !sessionsByTarget.has(info.targetId)) {
         var aid = sendRaw('Target.attachToTarget', { targetId: info.targetId, flatten: true });
         browserCommands.set(aid, { kind: 'attach', targetInfo: info });
       }
@@ -505,9 +522,14 @@ function createProxy(listenPort, targetPort, handlers) {
     if (cdpSessionId) {
       var st = sessions.get(cdpSessionId);
       if (onCdpEvent) emit(entry, st ? st.wsId : 'cdp-unknown', st || null);
-      // handleSessionMessage needs the parseMessage-shaped entry (ts/params/method),
-      // not the raw CDP frame JSON.
-      if (st) handleSessionMessage(st, entry);
+      if (st) {
+        // handleSessionMessage needs the parseMessage-shaped entry (ts/params/method),
+        // not the raw CDP frame JSON.
+        handleSessionMessage(st, entry);
+        // In flatten mode Target.attachedToTarget/detachedFromTarget for child
+        // targets (OOPIF, workers) arrive on the PARENT session.
+        if (entry.method && entry.method.indexOf('Target.') === 0) handleBrowserEvent(parsed);
+      }
       return;
     }
 
